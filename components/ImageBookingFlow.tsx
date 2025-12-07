@@ -4,8 +4,8 @@ import dayGridPlugin from "@fullcalendar/daygrid";
 import { supabase } from "../services/supabase";
 import { Servicio } from "../types";
 import { useAuth } from "../contexts/AuthContext";
-// Componente HourPicker original del usuario
-import HourPicker from "./HourPicker"; 
+import HourPicker from "./HourPicker";
+import { eachDayOfInterval, format, parseISO } from "date-fns";
 
 interface Props {
   service: Servicio | null;
@@ -16,7 +16,6 @@ const SUCCESS_GREEN = "#73A954"; // Color verde definido
 const SUCCESS_LIGHT = "#99bf7a"; // Un verde un poco más claro para el hover/días disponibles
 
 // --- Funciones de Utilidad ---
-
 const darken = (hex: string, amt = 18) => {
   const c = hex.replace("#", "");
   let r = parseInt(c.substring(0, 2), 16);
@@ -39,7 +38,6 @@ const getContrastColor = (hex: string) => {
 };
 
 // --- Componente Principal ---
-
 const ImageBookingFlow: React.FC<Props> = ({ service, onClose }) => {
   if (!service) return null;
   const { user } = useAuth();
@@ -54,7 +52,7 @@ const ImageBookingFlow: React.FC<Props> = ({ service, onClose }) => {
   const [success, setSuccess] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Lógica de arrastre (drag-to-close) - Mantenida para la interacción
+  // Lógica de arrastre (drag-to-close)
   const startY = useRef<number | null>(null);
   const dragY = useRef(0);
   const [translateY, setTranslateY] = useState(100);
@@ -94,27 +92,29 @@ const ImageBookingFlow: React.FC<Props> = ({ service, onClose }) => {
     startY.current = null;
     dragY.current = 0;
   };
-  // Fin de la lógica de arrastre
+  // Fin lógica arrastre
 
-  // Carga de empleados (mantenida del código original)
+  // --- loadEmployees: misma lógica que BookingModal (no pedir foto) ---
   useEffect(() => {
     const loadEmployees = async () => {
       if (!service?.idServicio) return;
       try {
-        const { data, error } = await supabase
+        const { data: empServData, error: empServError } = await supabase
           .from("empleado_servicio")
-          .select(`idusuarioempleado, disponible, usuario (id, nombre)`)
-          .eq("idservicio", service.idServicio);
+          // solicitamos idusuarioempleado, disponible, y sus datos de usuario (solo id, nombre, activo)
+          .select("idusuarioempleado, disponible, usuario(id, nombre, activo)")
+          .eq("idservicio", service.idServicio)
+          .eq("usuario.activo", true);
 
-        if (error) {
-          console.error("Error carga especialistas:", error);
+        if (empServError) {
+          console.error("Error carga especialistas:", empServError);
           setEmployees([]);
           return;
         }
 
         const resultado: any[] = [];
         const usados = new Set<string>();
-        (data || []).forEach((item: any) => {
+        (empServData || []).forEach((item: any) => {
           if (!item.disponible) return;
           const usuario = Array.isArray(item.usuario) ? item.usuario[0] : item.usuario;
           if (!usuario) return;
@@ -135,44 +135,120 @@ const ImageBookingFlow: React.FC<Props> = ({ service, onClose }) => {
     loadEmployees();
   }, [service]);
 
-  // Manejo de clic en el calendario
+  // Manejo click calendario
   const handleDateClick = (arg: any) => {
     setSelectedDate(arg.dateStr);
-    setSelectedHour(null); // Resetear la hora al cambiar de fecha
+    setSelectedHour(null);
     setStep(3);
   };
 
-  // Función MOCK para simular los días que tienen al menos 1 hora libre
-  // NOTA: En producción, esta función debería usar un RPC de Supabase para verificar disponibilidad real.
-  const fetchAvailableDaysMock = (fetchInfo: any, successCallback: any) => {
-    if (!selectedEmployee || !service) return successCallback([]);
+  // --- fetchAvailableDays: igual a la lógica de CalendarPicker/BookingModal ---
+  // recibe rango y devuelve eventos background para FullCalendar.
+  const fetchAvailableDays = async (fetchInfo: any, successCallback: any) => {
+    // Si no hay empleado seleccionado, devolvemos vacío (FullCalendar espera callback)
+    if (!selectedEmployee) return successCallback([]);
 
-    const startDate = new Date(fetchInfo.startStr);
-    const endDate = new Date(fetchInfo.endStr);
-    
-    const availableEvents: any[] = [];
-    let currentDate = startDate;
+    try {
+      const startDate = parseISO(fetchInfo.startStr);
+      const endDate = parseISO(fetchInfo.endStr);
 
-    while (currentDate <= endDate) {
-        const dateStr = currentDate.toISOString().split('T')[0];
-        
-        // Simulación: Los días 3, 4, 10, 15 y 20 de cualquier mes tienen disponibilidad
-        const dayOfMonth = currentDate.getDate();
-        // Aseguramos que la fecha no sea pasada
-        if ([3, 4, 10, 15, 20].includes(dayOfMonth) && currentDate >= new Date(new Date().setHours(0,0,0,0))) {
-            availableEvents.push({
-                start: dateStr,
-                display: 'background',
-                color: SUCCESS_LIGHT, // Fondo verde claro para indicar disponibilidad
-            });
+      // construir lista de días entre start y end (inclusive)
+      const days = eachDayOfInterval({ start: startDate, end: endDate });
+
+      const availableEvents: any[] = [];
+
+      for (const day of days) {
+        const fechaStr = format(day, "yyyy-MM-dd");
+
+        // omitir pasadas y lunes (mismo criterio que CalendarPicker)
+        if (fechaStr < format(new Date(), "yyyy-MM-dd")) continue;
+        if (day.getDay() === 1) continue; // lunes
+
+        // obtener reservas para ese empleado en la fecha
+        const { data: reservas } = await supabase
+          .from("reserva")
+          .select("hora, idservicio, estado")
+          .eq("idempleado", selectedEmployee.id)
+          .eq("fecha", fechaStr)
+          .neq("estado", "cancelada");
+
+        // obtener horario del empleado
+        const { data: horarioEmpleado } = await supabase
+          .from("empleado_horario")
+          .select("horario(horainicio, horafin)")
+          .eq("idusuarioempleado", selectedEmployee.id);
+
+        if (!horarioEmpleado || horarioEmpleado.length === 0) {
+          // sin horario no hay disponibilidad
+          continue;
         }
-        currentDate.setDate(currentDate.getDate() + 1);
+
+        const h = Array.isArray(horarioEmpleado[0].horario)
+          ? horarioEmpleado[0].horario[0]
+          : horarioEmpleado[0].horario;
+
+        if (!h) continue;
+
+        const horaInicio = parseInt(h.horainicio.split(":")[0], 10);
+        const horaFin = parseInt(h.horafin.split(":")[0], 10);
+
+        // calcular horas ocupadas (considerando duracion de cada reserva consultando servicio)
+        const horasOcupadas: number[] = [];
+        for (const r of reservas ?? []) {
+          const rh = parseInt(r.hora.split(":")[0], 10);
+          // si queremos considerar la duración de cada reserva, consultamos su servicio
+          try {
+            const { data: servData } = await supabase
+              .from("servicio")
+              .select("duracion")
+              .eq("idservicio", r.idservicio)
+              .single();
+            const duracionReserva = Math.ceil((servData?.duracion ?? 60) / 60);
+            for (let i = 0; i < duracionReserva; i++) {
+              horasOcupadas.push(rh + i);
+            }
+          } catch {
+            // si falla la consulta del servicio, asumimos 1h para esa reserva
+            horasOcupadas.push(rh);
+          }
+        }
+
+        // duracion del servicio que queremos agendar
+        const duracionServicio = Math.ceil((service.duracion ?? 60) / 60);
+
+        // comprobar si hay al menos un bloque libre entre horaInicio y horaFin
+        let libre = false;
+        for (let hCheck = horaInicio; hCheck + duracionServicio <= horaFin; hCheck++) {
+          let bloqueLibre = true;
+          for (let i = 0; i < duracionServicio; i++) {
+            if (horasOcupadas.includes(hCheck + i)) {
+              bloqueLibre = false;
+              break;
+            }
+          }
+          if (bloqueLibre) {
+            libre = true;
+            break;
+          }
+        }
+
+        if (libre) {
+          availableEvents.push({
+            start: fechaStr,
+            display: "background",
+            color: SUCCESS_LIGHT,
+          });
+        }
+      }
+
+      successCallback(availableEvents);
+    } catch (err) {
+      console.error("fetchAvailableDays error:", err);
+      successCallback([]);
     }
-    
-    successCallback(availableEvents);
   };
 
-  // Lógica de confirmación de reserva (mantenida del código original)
+  // Confirmar reserva (igual que antes)
   const handleConfirm = async () => {
     setError(null);
     if (!user || !selectedEmployee || !selectedDate || !selectedHour) {
@@ -184,7 +260,7 @@ const ImageBookingFlow: React.FC<Props> = ({ service, onClose }) => {
       const horaInicio = `${selectedHour}:00`;
       const duracion = Math.ceil((service.duracion ?? 60) / 60);
 
-      // Lógica de verificación y reserva
+      // consultar reservas existentes para ese empleado y fecha
       const { data: reservas } = await supabase
         .from("reserva")
         .select("hora")
@@ -192,7 +268,7 @@ const ImageBookingFlow: React.FC<Props> = ({ service, onClose }) => {
         .eq("fecha", selectedDate);
 
       const horasOcupadas = reservas?.map((r: any) => parseInt(r.hora.split(":")[0])) || [];
-      const inicio = parseInt(selectedHour.split(':')[0]);
+      const inicio = parseInt(selectedHour.split(":")[0]);
 
       for (let i = 0; i < duracion; i++) {
         if (horasOcupadas.includes(inicio + i)) {
@@ -219,9 +295,9 @@ const ImageBookingFlow: React.FC<Props> = ({ service, onClose }) => {
     } catch (e) {
       console.error("Error creando reserva:", e);
       setError("No se pudo crear la reserva.");
+    } finally {
+      setLoading(false);
     }
-
-    setLoading(false);
   };
 
   return (
@@ -290,7 +366,7 @@ const ImageBookingFlow: React.FC<Props> = ({ service, onClose }) => {
           {/* === PASO 2: Calendario y Fecha === */}
           {step === 2 && selectedEmployee && (
             <>
-              <p className="text-sm text-gray-600 mb-4">2. Selecciona una **fecha disponible** con {selectedEmployee.nombre}</p>
+              <p className="text-sm text-gray-600 mb-4">2. Selecciona una fecha disponible con {selectedEmployee.nombre}</p>
               <div className="flex flex-col md:flex-row gap-4">
                 <div className="flex-1 booking-calendar-override">
                   <FullCalendar
@@ -300,56 +376,52 @@ const ImageBookingFlow: React.FC<Props> = ({ service, onClose }) => {
                     dateClick={handleDateClick}
                     validRange={{ start: new Date().toISOString().split("T")[0] }}
                     height="auto"
-                    // Configuración para el header con estilo de imagen
                     headerToolbar={{
-                        left: 'prev',
-                        center: 'title',
-                        right: 'next'
+                      left: 'prev',
+                      center: 'title',
+                      right: 'next'
                     }}
                     customButtons={{
-                        prev: {
-                            text: '< Prev Month',
-                            click: () => calendarRef.current?.getApi().prev()
-                        },
-                        next: {
-                            text: 'Next Month >',
-                            click: () => calendarRef.current?.getApi().next()
-                        }
+                      prev: {
+                        text: '< Prev Month',
+                        click: () => calendarRef.current?.getApi().prev()
+                      },
+                      next: {
+                        text: 'Next Month >',
+                        click: () => calendarRef.current?.getApi().next()
+                      }
                     }}
-                    // Días disponibles pintados en verde claro
                     eventSources={[{
-                        events: fetchAvailableDaysMock, 
+                      // FullCalendar acepta una función (start,end,successCallback)
+                      events: (fetchInfo: any, successCallback: any) => fetchAvailableDays(fetchInfo, successCallback)
                     }]}
-                    eventDisplay="background" 
+                    eventDisplay="background"
                     dayMaxEvents={true}
-                    // Estilizado de los días de la semana
                     dayHeaderContent={(arg) => {
-                        return (
-                            <div className="text-xs uppercase font-medium text-center">
-                                {arg.text}
-                            </div>
-                        );
+                      return (
+                        <div className="text-xs uppercase font-medium text-center">
+                          {arg.text}
+                        </div>
+                      );
                     }}
-                    // Estilizado del número de día (resalta el seleccionado en verde oscuro)
                     dayCellContent={(arg) => {
-                        const dateStr = arg.date.toISOString().split('T')[0];
-                        const isSelected = dateStr === selectedDate;
-                        
-                        return (
-                            <div
-                                className={`text-center py-2 font-medium cursor-pointer transition-colors ${
-                                    isSelected 
-                                    ? 'bg-current text-white rounded-md' 
-                                    : 'hover:bg-gray-100 rounded-md'
-                                }`}
-                                style={{
-                                    backgroundColor: isSelected ? SUCCESS_GREEN : 'transparent',
-                                    color: isSelected ? 'white' : 'inherit'
-                                }}
-                            >
-                                {arg.dayNumberText}
-                            </div>
-                        );
+                      const dateStr = arg.date.toISOString().split('T')[0];
+                      const isSelected = dateStr === selectedDate;
+
+                      return (
+                        <div
+                          className={`text-center py-2 font-medium cursor-pointer transition-colors ${isSelected
+                            ? 'bg-current text-white rounded-md'
+                            : 'hover:bg-gray-100 rounded-md'
+                          }`}
+                          style={{
+                            backgroundColor: isSelected ? SUCCESS_GREEN : 'transparent',
+                            color: isSelected ? 'white' : 'inherit'
+                          }}
+                        >
+                          {arg.dayNumberText}
+                        </div>
+                      );
                     }}
                     titleFormat={{ year: 'numeric', month: 'long' }}
                   />
@@ -377,9 +449,6 @@ const ImageBookingFlow: React.FC<Props> = ({ service, onClose }) => {
                   setSelectedHour(h);
                   setStep(4);
                 }}
-                // Pasamos los colores al componente HourPicker para que pinte los disponibles en verde
-                
-                
               />
               <button onClick={() => setStep(2)} className="mt-4 underline text-sm">
                 ← Cambiar fecha

@@ -24,6 +24,18 @@ const initialFormData: EmployeeFormData = {
   password: '',
 };
 
+// Función ejemplo para enviar notificación (correo)
+const sendReservationNotification = async (email: string, message: string) => {
+  try {
+    // Aquí deberías llamar tu Edge Function o backend seguro
+    // que envíe el correo usando la service_role key
+    console.log(`Enviando correo a ${email}: ${message}`);
+    // await fetch('/api/send-email', { method: 'POST', body: JSON.stringify({ email, message }) });
+  } catch (err) {
+    console.error('Error enviando notificación:', err);
+  }
+};
+
 const PersonnelManager: React.FC = () => {
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [loading, setLoading] = useState(true);
@@ -226,29 +238,52 @@ const PersonnelManager: React.FC = () => {
 
       const currentHorarioId = currentHorarioData?.idhorario;
 
+      let reservas: any[] = [];
+
       if (currentHorarioId) {
-        const { data: reservas } = await supabase
+        const { data } = await supabase
           .from('reserva')
           .select('*')
           .eq('idempleado', selectedEmployeeId)
           .eq('idhorario', currentHorarioId);
 
-        if (reservas && reservas.length > 0) {
+        reservas = data || [];
+
+        if (reservas.length > 0) {
           const confirmReasign = window.confirm(
             `El empleado tiene ${reservas.length} reserva(s) en el horario actual. ¿Deseas reasignarlas al nuevo horario?`
           );
 
           if (!confirmReasign) return;
 
+          const enviarNotificacion = window.confirm('¿Deseas enviar notificación a los clientes sobre el cambio?');
+
           for (const r of reservas) {
+            // Reasignar reserva
             await supabase
               .from('reserva')
               .update({ idhorario: selectedHorario })
               .eq('id', r.id);
+
+            // Notificación por correo
+            if (enviarNotificacion && r.idcliente) {
+              try {
+                const { data: authData, error: authError } = await supabase.auth.admin.getUserById(r.idcliente);
+                if (authError) throw authError;
+                const email = authData?.user?.email;
+                if (email) {
+                  const horarioNombre = horarios.find(h => String(h.idhorario) === String(selectedHorario))?.nombre ?? '';
+                  await sendReservationNotification(email, `Tu cita ha sido reasignada al horario: ${horarioNombre}`);
+                }
+              } catch (err) {
+                console.error('Error enviando notificación al cliente:', err);
+              }
+            }
           }
         }
       }
 
+      // Actualizar empleado_horario
       await supabase.from('empleado_horario').delete().eq('idusuarioempleado', selectedEmployeeId);
 
       const selectedHorarioObj = horarios.find(h => String(h.idhorario) === String(selectedHorario));
@@ -256,6 +291,7 @@ const PersonnelManager: React.FC = () => {
       if (selectedHorarioObj) insertRow.tipo_turno = selectedHorarioObj.nombre;
 
       await supabase.from('empleado_horario').insert(insertRow);
+
       setIsHorarioModalOpen(false);
       setSuccess('Horario actualizado y reservas reasignadas si existían.');
       setTimeout(() => setSuccess(null), 3000);

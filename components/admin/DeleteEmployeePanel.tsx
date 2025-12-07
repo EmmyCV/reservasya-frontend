@@ -207,7 +207,7 @@ const DeleteEmployeePanel: React.FC<DeleteEmployeePanelProps> = ({ onClose }) =>
           disabled={pendingReservations.length > 0}
           className="mt-6 w-full bg-red-600 text-white py-3 rounded-lg hover:bg-red-700 disabled:bg-gray-400"
         >
-          Eliminar Empleado
+          Desactivar Empleado
         </button>
 
         <button

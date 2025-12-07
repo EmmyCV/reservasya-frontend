@@ -60,12 +60,7 @@ const HomePage: React.FC = () => {
                     </p>
 
                     <div className="flex gap-4">
-                        <Link
-                            to="/productos"
-                            className="px-6 py-3 border-2 border-white text-white font-semibold rounded hover:bg-white hover:text-gray-800 transition"
-                        >
-                            Productos
-                        </Link>
+                       
                         <Link
                             to={getDashboardLink()}
                             style={{ backgroundColor: '#9F6A6A' }}
